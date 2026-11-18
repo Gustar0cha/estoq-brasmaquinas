@@ -3006,8 +3006,10 @@ async function montarDashboard(contagemId: string) {
   const faltas = { skus: 0, quantidade: 0, custo: 0 };
   const sobras = { skus: 0, quantidade: 0, custo: 0 };
   const reservados = { itens: 0, quantidade: 0, valor: 0 };
-  const topFin: { descricao: string; local: string; valor: number }[] = [];
-  const topFis: { descricao: string; local: string; quantidade: number }[] = [];
+  // Diferença com sinal (falta < 0, sobra > 0): o painel colore e soma.
+  type Top = { codigoProduto: string; descricao: string; local: string; unidade: string; diferenca: number };
+  const topFin: (Top & { valor: number })[] = [];
+  const topFis: (Top & { quantidade: number })[] = [];
   type Bloco = { total: number; contados: number; emAndamento: number; divergencias: number };
   const ruas = new Map<string, Bloco & { predios: Map<string, Bloco> }>();
   const novo = (): Bloco => ({ total: 0, contados: 0, emAndamento: 0, divergencias: 0 });
@@ -3026,8 +3028,9 @@ async function montarDashboard(contagemId: string) {
     divergenciaAbs += v;
     if (d < 0) { faltas.skus += 1; faltas.quantidade += -d; faltas.custo += v; faltaV += v; }
     else { sobras.skus += 1; sobras.quantidade += d; sobras.custo += v; sobraV += v; }
-    topFin.push({ descricao: l.descricao, local, valor: v });
-    topFis.push({ descricao: l.descricao, local, quantidade: Math.abs(d) });
+    const top = { codigoProduto: l.codigoProduto, descricao: l.descricao, local, unidade: l.unidade, diferenca: d };
+    topFin.push({ ...top, valor: v });
+    topFis.push({ ...top, quantidade: Math.abs(d) });
   };
 
   for (const e of universo) {
@@ -3240,6 +3243,173 @@ async function montarDashboard(contagemId: string) {
     progressoLocais,
     operadoresAtivos: new Set(sessoesAbertas.map((s) => s.usuarioId)).size,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Produtividade de quem contou (Visão geral)
+// ---------------------------------------------------------------------------
+//
+// Tempo contando = o tempo com local aberto, somando os intervalos entre
+// abrir o local, cada registro e finalizar. Intervalo maior que 15 min é
+// pausa (almoço, local esquecido aberto) e não entra. Itens são os de 1ª
+// contagem, como no ranking; recontagens contam à parte. Item zerado ao
+// finalizar não foi contado por ninguém e fica de fora.
+
+const PAUSA_MAX_MS = 15 * 60_000;
+
+export interface ProdutividadeColaborador {
+  usuarioId: string;
+  nome: string;
+  itens: number;
+  recontagens: number;
+  divergencias: number;
+  acuracia: number;
+  locais: number;
+  tempoMinutos: number;
+  itensPorHora: number | null;
+  minutosPorLocal: number | null;
+  segundosPorItem: number | null;
+  primeiro: string | null;
+  ultimo: string | null;
+  contandoAgora: boolean;
+}
+
+export function produtividadeContagem(contagemId: string): Promise<ProdutividadeColaborador[]> {
+  return lembrar(cacheDashboard, `produtividade:${contagemId}`, () => montarProdutividade(contagemId));
+}
+
+async function montarProdutividade(contagemId: string): Promise<ProdutividadeColaborador[]> {
+  const [{ linhas }, sessoes] = await Promise.all([
+    relatorioContagemLivre(contagemId),
+    prisma.contagemLivreSessao.findMany({
+      where: { contagemId },
+      select: {
+        usuarioId: true,
+        iniciadaEm: true,
+        finalizadaEm: true,
+        usuario: { select: { nome: true } },
+        registros: {
+          where: { zeradoPor: null },
+          select: { registradoEm: true, iniciadoEm: true, numeroContagem: true, codigoProduto: true, localCodigo: true, empresaCodigo: true },
+          orderBy: { registradoEm: 'asc' },
+        },
+      },
+    }),
+  ]);
+  const divergente = new Set(linhas.filter((l) => l.tipoDivergencia === 'ESTOQUE').map((l) => `${l.codigoProduto}|${l.localCodigo}|${l.empresaCodigo}`));
+
+  type Acumulado = Omit<ProdutividadeColaborador, 'acuracia' | 'tempoMinutos' | 'itensPorHora' | 'minutosPorLocal' | 'segundosPorItem'> & {
+    tempoMs: number;
+    itemMs: number;
+    itensComTempo: number;
+  };
+  const porUsuario = new Map<string, Acumulado>();
+  for (const s of sessoes) {
+    const u: Acumulado = porUsuario.get(s.usuarioId) ?? {
+      usuarioId: s.usuarioId,
+      nome: s.usuario.nome,
+      itens: 0,
+      recontagens: 0,
+      divergencias: 0,
+      locais: 0,
+      primeiro: null,
+      ultimo: null,
+      contandoAgora: false,
+      tempoMs: 0,
+      itemMs: 0,
+      itensComTempo: 0,
+    };
+    if (s.finalizadaEm) u.locais += 1;
+    else u.contandoAgora = true;
+
+    const marcos = [s.iniciadaEm.getTime(), ...s.registros.map((r) => r.registradoEm.getTime())];
+    if (s.finalizadaEm) marcos.push(s.finalizadaEm.getTime());
+    marcos.sort((a, b) => a - b);
+    for (let i = 1; i < marcos.length; i += 1) {
+      const intervalo = marcos[i] - marcos[i - 1];
+      if (intervalo > 0 && intervalo <= PAUSA_MAX_MS) u.tempoMs += intervalo;
+    }
+
+    for (const r of s.registros) {
+      if (r.numeroContagem === 1) {
+        u.itens += 1;
+        if (divergente.has(`${r.codigoProduto}|${r.localCodigo}|${r.empresaCodigo}`)) u.divergencias += 1;
+      } else {
+        u.recontagens += 1;
+      }
+      const item = r.registradoEm.getTime() - r.iniciadoEm.getTime();
+      if (item > 0 && item <= PAUSA_MAX_MS) {
+        u.itemMs += item;
+        u.itensComTempo += 1;
+      }
+      const em = r.registradoEm.toISOString();
+      if (!u.primeiro || em < u.primeiro) u.primeiro = em;
+      if (!u.ultimo || em > u.ultimo) u.ultimo = em;
+    }
+    porUsuario.set(s.usuarioId, u);
+  }
+
+  const umaCasa = (v: number) => Math.round(v * 10) / 10;
+  return [...porUsuario.values()]
+    .filter((u) => u.itens + u.recontagens > 0 || u.contandoAgora)
+    .map(({ tempoMs, itemMs, itensComTempo, ...u }) => {
+      const horas = tempoMs / 3_600_000;
+      const contados = u.itens + u.recontagens;
+      return {
+        ...u,
+        acuracia: u.itens ? umaCasa(((u.itens - u.divergencias) / u.itens) * 100) : 100,
+        tempoMinutos: Math.round(tempoMs / 60_000),
+        itensPorHora: tempoMs >= 60_000 && contados ? umaCasa(contados / horas) : null,
+        minutosPorLocal: u.locais ? umaCasa(tempoMs / 60_000 / u.locais) : null,
+        segundosPorItem: itensComTempo ? Math.round(itemMs / itensComTempo / 1000) : null,
+      };
+    })
+    .sort((a, b) => b.itens - a.itens);
+}
+
+export async function gerarProdutividadeXlsx(contagemId: string): Promise<{ buffer: ExcelJS.Buffer; nomeArquivo: string }> {
+  const contagem = await prisma.contagemLivre.findUnique({ where: { id: contagemId }, select: { nome: true } });
+  if (!contagem) throw new ErroContagemLivre('Contagem não encontrada.', 'NAO_ENCONTRADA');
+  const lista = await produtividadeContagem(contagemId);
+
+  const workbook = new ExcelJS.Workbook();
+  const planilha = workbook.addWorksheet('Quem contou');
+  planilha.addRow([`Quem contou · ${contagem.nome}`]).font = { bold: true, size: 14 };
+  planilha.addRow([`Gerado em ${new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`]);
+  planilha.addRow(['Tempo contando: tempo com local aberto, sem pausas de mais de 15 minutos. Itens: 1ª contagem; recontagens à parte.']);
+  planilha.addRow([]);
+  const horas = (min: number) => `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}`;
+  const colunas: [string, number, (u: ProdutividadeColaborador) => string | number | null, string?][] = [
+    ['Colaborador', 24, (u) => u.nome],
+    ['Itens contados', 12, (u) => u.itens, '#,##0'],
+    ['Recontagens', 12, (u) => u.recontagens, '#,##0'],
+    ['Divergências', 12, (u) => u.divergencias, '#,##0'],
+    ['Acerto', 10, (u) => u.acuracia / 100, '0.0%'],
+    ['Locais finalizados', 12, (u) => u.locais, '#,##0'],
+    ['Tempo contando', 12, (u) => horas(u.tempoMinutos)],
+    ['Itens por hora', 11, (u) => u.itensPorHora, '#,##0.0'],
+    ['Minutos por local', 11, (u) => u.minutosPorLocal, '#,##0.0'],
+    ['Segundos por item', 11, (u) => u.segundosPorItem, '#,##0'],
+    ['Primeiro registro', 19, (u) => formatoHora(u.primeiro)],
+    ['Último registro', 19, (u) => formatoHora(u.ultimo)],
+  ];
+  const cab = planilha.addRow(colunas.map((c) => c[0]));
+  cab.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  cab.eachCell((c) => {
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E3D' } };
+  });
+  for (const u of lista) {
+    const linha = planilha.addRow(colunas.map((c) => c[2](u)));
+    colunas.forEach((c, i) => {
+      if (c[3]) linha.getCell(i + 1).numFmt = c[3];
+    });
+  }
+  colunas.forEach((c, i) => {
+    planilha.getColumn(i + 1).width = c[1];
+  });
+  planilha.views = [{ state: 'frozen', ySplit: cab.number }];
+  const nome = contagem.nome.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return { buffer: await workbook.xlsx.writeBuffer(), nomeArquivo: `quem-contou-${nome || 'contagem'}.xlsx` };
 }
 
 // O slide "Quarentena" da TV, no formato que ela já desenha.

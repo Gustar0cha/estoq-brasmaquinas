@@ -347,6 +347,17 @@ contagemLivreRouter.get('/:id/dashboard', autenticar, exigirLeitura, rota(async 
   res.json(await servico.dashboardContagemLivre(param(req, 'id')));
 }));
 
+contagemLivreRouter.get('/:id/produtividade', autenticar, exigirLeitura, rota(async (req, res) => {
+  res.json(await servico.produtividadeContagem(param(req, 'id')));
+}));
+
+contagemLivreRouter.get('/:id/produtividade.xlsx', autenticar, exigirLeitura, rota(async (req, res) => {
+  const { buffer, nomeArquivo } = await servico.gerarProdutividadeXlsx(param(req, 'id'));
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${nomeArquivo}"`);
+  res.send(Buffer.from(buffer as ArrayBuffer));
+}));
+
 contagemLivreRouter.get('/:id/dashboard-quarentena', autenticar, exigirLeitura, rota(async (req, res) => {
   res.json(await servico.dashboardQuarentena(param(req, 'id')));
 }));
