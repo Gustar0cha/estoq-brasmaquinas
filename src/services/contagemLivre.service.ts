@@ -2699,8 +2699,19 @@ const formatoHora = (iso: string | null) =>
 
 export async function gerarRelatorioXlsx(contagemId: string): Promise<{ buffer: ExcelJS.Buffer; nomeArquivo: string }> {
   const { contagem, linhas } = await montarRelatorio(contagemId);
+  return montarPlanilhaRelatorio(contagem, linhas);
+}
 
+// Separada da consulta pra dar pra gerar a planilha a partir de linhas
+// prontas (teste do layout sem banco nem Sankhya).
+export async function montarPlanilhaRelatorio(
+  contagem: { nome: string; rotuloCopia: string; empresas: { nome: string }[] },
+  linhas: LinhaRelatorioLivre[]
+): Promise<{ buffer: ExcelJS.Buffer; nomeArquivo: string }> {
   const workbook = new ExcelJS.Workbook();
+  // As colunas de valor são fórmulas: o Excel recalcula tudo ao abrir, em vez
+  // de confiar só no resultado guardado (que o ExcelJS omite quando é 0).
+  workbook.calcProperties.fullCalcOnLoad = true;
   const planilha = workbook.addWorksheet('Contagem');
 
   planilha.addRow([contagem.nome]).font = { bold: true, size: 14 };
@@ -2709,65 +2720,85 @@ export async function gerarRelatorioXlsx(contagemId: string): Promise<{ buffer: 
   planilha.addRow([`Gerado em ${new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`]);
   planilha.addRow([]);
 
-  // As 18 primeiras colunas são exatamente as que a operação pediu, nessa
-  // ordem. Depois delas vem o que o relatório precisa pra ser lido sem
-  // ambiguidade: a situação, o fora-do-local e a quantidade de cada contagem.
-  const colunas: { titulo: string; largura: number; valor: (l: LinhaRelatorioLivre) => string | number | null; numero?: string }[] = [
+  // Ordem e nomes das colunas no modelo pedido pela operação (chamado #751,
+  // planilha "CONTAGEM-RUA-1 - SUGESTÃO DE MODELO" do Delorme): custo e
+  // estoque primeiro, depois o valor em R$ de cada quantidade, contado,
+  // divergência, quem contou e, por último, o detalhe de local/liberações.
+  //
+  // As colunas de valor (VLR ...) e o disponível são FÓRMULAS (custo ×
+  // quantidade), como no modelo: quem corrige um número na planilha vê o
+  // valor acompanhar. O resultado vai junto, pra quem abre sem recalcular.
+  // Sem custo, ou item não contado, a célula fica vazia em vez de um 0 que
+  // pareceria um valor apurado.
+  type Valor = ExcelJS.CellValue;
+  const formula = (expressao: string, resultado: number | null): Valor =>
+    resultado === null ? null : { formula: expressao, result: Math.round(resultado * 100) / 100 };
+  const DINHEIRO = '#,##0.00';
+  const QTD = '#,##0.###';
+
+  const colunas: { titulo: string; largura: number; valor: (l: LinhaRelatorioLivre, r: number) => Valor; numero?: string; total?: boolean }[] = [
     { titulo: 'CODPROD', largura: 11, valor: (l) => Number(l.codigoProduto) || l.codigoProduto },
-    { titulo: 'DESCPROD', largura: 44, valor: (l) => l.descricao },
-    { titulo: 'Quantidade Contada', largura: 12, valor: (l) => l.quantidadeContada, numero: '#,##0.###' },
-    { titulo: 'Quantidade Disponível', largura: 12, valor: (l) => l.quantidadeDisponivel, numero: '#,##0.###' },
-    { titulo: 'Quantidade Total', largura: 12, valor: (l) => l.quantidadeTotal, numero: '#,##0.###' },
-    { titulo: 'Quantidade Reservada', largura: 12, valor: (l) => l.quantidadeReservada, numero: '#,##0.###' },
-    { titulo: 'Quantidade Divergente', largura: 12, valor: (l) => l.quantidadeDivergente, numero: '#,##0.###;[Red]-#,##0.###' },
+    { titulo: 'DESCPROD', largura: 60, valor: (l) => l.descricao },
+    { titulo: 'Custo Unitário Médio s/ ICMS', largura: 14, valor: (l) => l.custoUnitario, numero: DINHEIRO },
+    { titulo: 'ESTOQUE TOTAL', largura: 12, valor: (l) => l.quantidadeTotal, numero: DINHEIRO },
+    { titulo: 'ESTOQUE RESERVADO', largura: 12, valor: (l) => l.quantidadeReservada, numero: DINHEIRO },
+    { titulo: 'ESTOQUE DISPONÍVEL', largura: 12, valor: (l, r) => formula(`D${r}-E${r}`, l.quantidadeDisponivel), numero: DINHEIRO },
+    { titulo: 'VLR ESTOQUE TOTAL', largura: 13, valor: (l, r) => formula(`C${r}*D${r}`, l.custoUnitario === null ? null : l.custoUnitario * l.quantidadeTotal), numero: DINHEIRO, total: true },
+    { titulo: 'VLR ESTOQUE RESERVADO', largura: 13, valor: (l, r) => formula(`C${r}*E${r}`, l.custoUnitario === null ? null : l.custoUnitario * l.quantidadeReservada), numero: DINHEIRO, total: true },
+    { titulo: 'VLR ESTOQUE DISPONÍVEL', largura: 13, valor: (l, r) => formula(`C${r}*F${r}`, l.custoUnitario === null ? null : l.custoUnitario * l.quantidadeDisponivel), numero: DINHEIRO, total: true },
+    { titulo: 'TOTAL ESTOQUE CONTADO', largura: 12, valor: (l) => l.quantidadeContada, numero: DINHEIRO },
+    { titulo: 'VLR TOTAL CONTADO', largura: 13, valor: (l, r) => formula(`C${r}*J${r}`, l.custoUnitario === null || l.quantidadeContada === null ? null : l.custoUnitario * l.quantidadeContada), numero: DINHEIRO, total: true },
+    { titulo: 'TOTAL QUANT DIVERGENTE', largura: 12, valor: (l) => l.quantidadeDivergente, numero: DINHEIRO },
+    { titulo: 'VLR TOTAL DIVERGENTE', largura: 13, valor: (l, r) => formula(`C${r}*L${r}`, l.custoUnitario === null || l.quantidadeDivergente === null ? null : l.custoUnitario * l.quantidadeDivergente), numero: DINHEIRO, total: true },
+    { titulo: 'SITUAÇÃO', largura: 13, valor: (l) => (l.situacao === 'CONTADO' ? 'Contado' : 'Não contado') },
+    { titulo: 'RECONTAGEM', largura: 13, valor: (l) => `${l.recontagem !== 'NAO' && l.recontagemNumero === 3 ? '3ª ' : ''}${({ NAO: '', PENDENTE: 'Pendente', FEITA: 'Feita' })[l.recontagem]}` },
+    { titulo: '1º usuário que contou', largura: 18, valor: (l) => l.usuario1 },
+    { titulo: 'Qtd. 1ª contagem', largura: 11, valor: (l) => l.quantidade1, numero: QTD },
+    { titulo: '2º usuário que contou', largura: 18, valor: (l) => l.usuario2 },
+    { titulo: 'Qtd. 2ª contagem', largura: 11, valor: (l) => l.quantidade2, numero: QTD },
+    { titulo: '3º usuário que contou', largura: 18, valor: (l) => l.usuario3 },
+    { titulo: 'Qtd. 3ª contagem', largura: 11, valor: (l) => l.quantidade3, numero: QTD },
+    { titulo: 'Loja', largura: 11, valor: (l) => l.empresa },
     { titulo: 'CODLOCAL', largura: 11, valor: (l) => Number(l.localCodigo) || l.localCodigo },
     { titulo: 'DESCLOCAL', largura: 32, valor: (l) => l.local },
-    { titulo: 'Usuário que contou', largura: 18, valor: (l) => l.usuario1 },
+    { titulo: 'Tipo de divergência', largura: 14, valor: (l) => (l.tipoDivergencia === 'ESTOQUE' ? 'Estoque' : l.tipoDivergencia === 'LOCAL' ? 'Local' : '') },
+    { titulo: 'Fora do local', largura: 10, valor: (l) => (l.foraDoLocal ? 'Sim' : 'Não') },
     { titulo: 'Início 1ª contagem', largura: 19, valor: (l) => formatoHora(l.inicio1) },
     { titulo: 'Fim 1ª contagem', largura: 19, valor: (l) => formatoHora(l.fim1) },
-    { titulo: '2º usuário que contou', largura: 18, valor: (l) => l.usuario2 },
     { titulo: 'Início 2ª contagem', largura: 19, valor: (l) => formatoHora(l.inicio2) },
     { titulo: 'Fim 2ª contagem', largura: 19, valor: (l) => formatoHora(l.fim2) },
-    { titulo: '3º usuário que contou', largura: 18, valor: (l) => l.usuario3 },
     { titulo: 'Início 3ª contagem', largura: 19, valor: (l) => formatoHora(l.inicio3) },
     { titulo: 'Fim 3ª contagem', largura: 19, valor: (l) => formatoHora(l.fim3) },
-    { titulo: 'Custo Unitário Médio s/ ICMS', largura: 14, valor: (l) => l.custoUnitario, numero: 'R$ #,##0.00' },
-    { titulo: 'Custo Total da Contagem', largura: 15, valor: (l) => l.custoContagem, numero: 'R$ #,##0.00' },
-    { titulo: 'Custo Total do Sistema', largura: 15, valor: (l) => l.custoSistema, numero: 'R$ #,##0.00' },
-    { titulo: 'Situação', largura: 13, valor: (l) => (l.situacao === 'CONTADO' ? 'Contado' : 'Não contado') },
-    { titulo: 'Fora do local', largura: 10, valor: (l) => (l.foraDoLocal ? 'Sim' : 'Não') },
     { titulo: 'Local na cópia', largura: 32, valor: (l) => l.locaisNaCopia.join(' · ') },
     { titulo: 'Achado em', largura: 32, valor: (l) => l.achadoEm.join(' · ') },
     { titulo: 'Fora do local liberado por', largura: 22, valor: (l) => l.liberadoPor.join(', ') },
     { titulo: 'Zerado ao finalizar, liberado por', largura: 22, valor: (l) => l.zeradoPor ?? '' },
+    { titulo: 'Quarentena', largura: 26, valor: (l) => (l.quarentena ? `${l.quarentena.usuario} · ${formatoHora(l.quarentena.em)}` : '') },
+    // Fora do modelo (que é anterior ao chamado #715): ficam no fim pra não
+    // perder a justificativa e as decisões do gestor.
     { titulo: 'Justificativa da divergência', largura: 40, valor: (l) => (l.justificativa ? `${l.justificativa.texto} (${l.justificativa.por})` : '') },
     { titulo: 'Decisões do gestor', largura: 50, valor: (l) => l.ocorrencias.map((o) => `${o.titulo}: ${o.descricao}`).join(' | ') },
-    { titulo: 'Tipo de divergência', largura: 14, valor: (l) => (l.tipoDivergencia === 'ESTOQUE' ? 'Estoque' : l.tipoDivergencia === 'LOCAL' ? 'Local' : '') },
-    { titulo: 'Divergência do produto', largura: 12, valor: (l) => l.divergenciaProduto, numero: '#,##0.###;[Red]-#,##0.###' },
-    { titulo: 'Qtd. 1ª contagem', largura: 11, valor: (l) => l.quantidade1, numero: '#,##0.###' },
-    { titulo: 'Qtd. 2ª contagem', largura: 11, valor: (l) => l.quantidade2, numero: '#,##0.###' },
-    { titulo: 'Qtd. 3ª contagem', largura: 11, valor: (l) => l.quantidade3, numero: '#,##0.###' },
-    { titulo: 'Recontagem', largura: 11, valor: (l) => `${l.recontagem !== 'NAO' && l.recontagemNumero === 3 ? '3ª ' : ''}${({ NAO: '', PENDENTE: 'Pendente', FEITA: 'Feita' })[l.recontagem]}` },
-    { titulo: 'Quarentena', largura: 26, valor: (l) => (l.quarentena ? `${l.quarentena.usuario} · ${formatoHora(l.quarentena.em)}` : '') },
-    { titulo: 'Loja', largura: 11, valor: (l) => l.empresa },
   ];
 
   const cabecalho = planilha.addRow(colunas.map((c) => c.titulo));
-  cabecalho.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-  cabecalho.alignment = { vertical: 'middle', wrapText: true };
-  cabecalho.height = 32;
+  cabecalho.font = { bold: true };
+  cabecalho.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  cabecalho.height = 56;
   cabecalho.eachCell((celula) => {
-    celula.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E3D' } };
+    celula.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } };
   });
   const linhaCabecalho = cabecalho.number;
 
   for (const l of linhas) {
-    const linha = planilha.addRow(colunas.map((c) => c.valor(l)));
+    const r = planilha.rowCount + 1;
+    const linha = planilha.addRow(colunas.map((c) => c.valor(l, r)));
     colunas.forEach((c, i) => {
       if (c.numero) linha.getCell(i + 1).numFmt = c.numero;
     });
     if (l.situacao === 'NAO_CONTADO') linha.font = { color: { argb: 'FF8A8F8E' } };
   }
+  const primeira = linhaCabecalho + 1;
+  const ultima = planilha.rowCount;
 
   colunas.forEach((c, i) => {
     planilha.getColumn(i + 1).width = c.largura;
@@ -2775,18 +2806,22 @@ export async function gerarRelatorioXlsx(contagemId: string): Promise<{ buffer: 
   planilha.views = [{ state: 'frozen', ySplit: linhaCabecalho, xSplit: 2 }];
   planilha.autoFilter = { from: { row: linhaCabecalho, column: 1 }, to: { row: linhaCabecalho, column: colunas.length } };
 
-  // Totais em dinheiro no rodapé — é a linha que a diretoria lê primeiro.
-  const totalContagem = linhas.reduce((t, l) => t + (l.custoContagem ?? 0), 0);
-  const totalSistema = linhas.reduce((t, l) => t + (l.custoSistema ?? 0), 0);
-  const rodape = planilha.addRow(
-    colunas.map((c) =>
-      c.titulo === 'DESCPROD' ? 'TOTAL' : c.titulo === 'Custo Total da Contagem' ? totalContagem : c.titulo === 'Custo Total do Sistema' ? totalSistema : null
-    )
-  );
-  rodape.font = { bold: true };
+  // Totais em R$ no rodapé — é a linha que a diretoria lê primeiro. SOMA das
+  // colunas de valor, com o resultado já calculado.
+  const rodape = planilha.addRow([]);
+  rodape.getCell(2).value = 'TOTAL';
   colunas.forEach((c, i) => {
-    if (c.numero) rodape.getCell(i + 1).numFmt = c.numero;
+    if (!c.total) return;
+    const letra = planilha.getColumn(i + 1).letter;
+    const soma = linhas.reduce((t, l, k) => {
+      const v = c.valor(l, primeira + k);
+      return t + (v && typeof v === 'object' && 'result' in v ? Number(v.result) || 0 : 0);
+    }, 0);
+    const celula = rodape.getCell(i + 1);
+    celula.value = { formula: linhas.length ? `SUM(${letra}${primeira}:${letra}${ultima})` : '0', result: Math.round(soma * 100) / 100 };
+    celula.numFmt = c.numero ?? DINHEIRO;
   });
+  rodape.font = { bold: true };
 
   const seguro = contagem.nome.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w-]+/g, '-').replace(/-+/g, '-');
   return { buffer: await workbook.xlsx.writeBuffer(), nomeArquivo: `${seguro || 'contagem'}.xlsx` };
