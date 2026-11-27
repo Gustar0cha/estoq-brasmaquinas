@@ -77,6 +77,12 @@ app.use('/painel', express.static(PASTA_PAINEL));
 // rota porque o Express 5 mudou a sintaxe de wildcard.
 app.use('/painel', (_req, res) => res.sendFile(path.join(PASTA_PAINEL, 'index.html')));
 
+// Auto-update do APK (rota pública). Precisa vir ANTES do app web em /app:
+// o fallback de SPA logo abaixo responde index.html pra qualquer /app/*, e
+// registrada depois dele, /app/versao devolvia HTML e o app nunca via a
+// versão nova.
+app.use('/app/versao', appVersaoRouter);
+
 // O app do celular para o navegador (iPhone, chamado #638): mesma ideia do
 // painel, em /app.
 const PASTA_APP = path.resolve(__dirname, '..', 'public', 'app');
@@ -106,4 +112,3 @@ app.use('/projetos', projetoRouter);
 app.use('/contagem', contagemRouter);
 app.use('/contagem-itens', contagemItensRouter);
 app.use('/produtos-negativados', negativadosRouter);
-app.use('/app/versao', appVersaoRouter);
